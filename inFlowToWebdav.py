@@ -267,6 +267,59 @@ def fetch_bc_status_counts(status_id):
     print(f"<< fetch_bc_status_counts({status_id}) returning {dict(counts)}")
     return counts
 
+def fetch_bc_category_ids_by_sku():
+    """Return all BigCommerce category IDs for each product and variant SKU."""
+    print(">> fetch_bc_category_ids_by_sku() called")
+    categories_by_sku = {}
+    page = 1
+
+    while True:
+        resp = retry_request(
+            lambda: BC_SESSION.get(
+                f"{BC_BASE_URL}/{BC_STORE_ID}/v3/catalog/products",
+                params={'limit': 250, 'page': page, 'include': 'variants'},
+                timeout=BC_TIMEOUT
+            ),
+            label=f"BC catalog products page={page}"
+        )
+        if resp is None:
+            raise RuntimeError(f"Could not fetch BigCommerce catalog page {page}; JSON not uploaded")
+
+        try:
+            payload = resp.json()
+            catalog_products = payload['data']
+            pagination = payload['meta']['pagination']
+            total_pages = int(pagination['total_pages'])
+            if not isinstance(catalog_products, list):
+                raise ValueError('Catalog data is not a list')
+        except (ValueError, TypeError, KeyError) as exc:
+            raise RuntimeError(f"Invalid BigCommerce catalog page {page}; JSON not uploaded") from exc
+
+        for product in catalog_products:
+            category_ids = product.get('categories')
+            if not isinstance(category_ids, list):
+                raise RuntimeError(f"Missing categories for BigCommerce product {product.get('id')}")
+            category_ids = sorted(set(category_ids))
+            variants = product.get('variants') or []
+            if not isinstance(variants, list):
+                raise RuntimeError(f"Invalid variants for BigCommerce product {product.get('id')}")
+
+            for entry in [product] + variants:
+                sku = str(entry.get('sku') or '').strip().upper()
+                if not sku:
+                    continue
+                previous = categories_by_sku.get(sku)
+                if previous is not None and previous != category_ids:
+                    raise RuntimeError(f"Ambiguous BigCommerce category assignment for SKU {sku}")
+                categories_by_sku[sku] = category_ids
+
+        if page >= total_pages:
+            break
+        page += 1
+
+    print(f"<< fetch_bc_category_ids_by_sku() mapped {len(categories_by_sku)} SKUs")
+    return categories_by_sku
+
 # ─── InFlow fetchers ───────────────────────────────────────────────────────
 def fetch_all_products():
     print(">> fetch_all_products() called")
@@ -367,6 +420,15 @@ def fetch_product_list():
     summary_map = fetch_summaries(products)
     bc_status9  = fetch_bc_status_counts(9)
     bc_status7  = fetch_bc_status_counts(7)
+    bc_category_ids_by_sku = fetch_bc_category_ids_by_sku()
+
+    matched_skus = sum(
+        1 for p in products
+        if str(p.get('sku') or '').strip().upper() in bc_category_ids_by_sku
+    )
+    if not matched_skus:
+        raise RuntimeError('No InFlow SKUs matched the BigCommerce catalog; JSON not uploaded')
+    print(f"   .. matched {matched_skus} of {len(products)} InFlow products to BigCommerce SKUs")
 
     filtered_products = []
     for p in products:
@@ -420,6 +482,7 @@ def fetch_product_list():
             'sku':        sku_val,
             'name':       p.get('name', ''),
             'Category':   p.get('category', {}).get('name', ''),
+            'BigCommerceCategoryIds': bc_category_ids_by_sku.get(sku_upper.strip(), []),
             'Qty':        qty_avail,
             'quantityOnPurchaseOrder': qty_on_po,
             'bc_status9': bc_status9.get(sku_upper, 0),
